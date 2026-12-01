@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Glow Bars</title>
+<script src="vendor/p5.min.js"></script>
+<script src="vendor/matter.min.js"></script>
+<script src="vendor/tone.js"></script>
+<script>p5.disableFriendlyErrors = true; window.HANDS = { status: 'loading…', hands: [] };</script>
+<!-- ?v= forces Chrome to fetch the latest file after an edit — bump it when hands.js / sound.js change -->
+<script type="module" src="hands.js?v=5"></script>
+<script src="sound.js?v=7"></script>
+<script src="record.js?v=1"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #e6ddd6; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<script>
+// Reference frame is 1280×1600 (4:5). Bars are authored in those units.
+const REF_W = 1280, REF_H = 1600;
+
+// ── Look (eyeball these) ─────────────────────────────────
+const CONFIG = {
+  glow:    34,     // tight glow around each bar (ref px)
+  halo:    120,    // wide coloured halo (ref px)
+  bloom:   3,      // halo passes — more = brighter, denser glow
+  breath:  0.18,   // how much each bar's glow pulses (0 = static)
+  drift:   0.03,   // how far the gradient blobs wander (fraction of frame)
+  speed:   1,      // overall animation speed
+  grain:   9,      // film grain strength (0–255 alpha) — kills gradient banding
+  bgRes:   0.1,    // gradient buffer resolution; lower = smoother/cheaper
+  length:  1.6,    // bar length multiplier vs the reference (1 = as traced)
+};
+
+// ── Feel (eyeball these) ─────────────────────────────────
+const FEEL = {
+  follow:   0.35,  // how tightly bars track fingertips per frame — lower = more trailing lag
+  fingerLen: 1.0,  // overall bar length ÷ your palm size on screen (wrist → middle knuckle)
+  lenEase:  0.25,  // how quickly a bar's length follows when your finger bends/moves in depth
+  flashOut: 0.05,  // how fast the pluck flare fades
+  flash:    1.2,   // glow flare amount while a note sounds
+  ripple:   0.9,   // seconds a pinch ripple lasts — 0 = none
+};
+
+// ── Background breathes with the sound ──
+// every pluck kicks a "breath" in; loud/overlapping notes (live audio level) push it further.
+const REACT = {
+  kick:        0.7,   // breath added per pluck (stacks with fast playing, capped at 1.5)
+  hold:        0.45,  // s — half-life of a pluck's kick (how long the inhale is sustained)
+  sensitivity: 8,     // live audio level → breath (adds on top of the kicks)
+  inhale:      0.14,  // how fast the gradient breathes in (0–1 per frame)
+  exhale:      0.025, // how slowly it breathes out — lower = longer, calmer exhale
+  swell:       0.2,   // blobs grow by up to this fraction
+  spread:      0.05,  // blobs drift outward from the centre by up to this fraction
+  swirl:       0.25,  // blobs rotate around the centre by up to this (rad) — left hand ↺, right hand ↻
+  wander:      1.5,   // their slow drift gets this many times wider while breathing
+  tint:        0.25,  // every other blob shifts this far toward the colour you just played
+};
+
+// ── Gravity (no hand → bars fall and pile on the floor) ──
+const PHYSICS = {
+  gravity:     1,     // 1 = Matter's default earth-ish pull
+  bounce:      0.25,  // restitution — 0 = thud, 1 = superball
+  friction:    0.5,   // how much bars grip each other / the floor
+  air:         0.012, // air drag — higher = floatier fall
+  fling:       1,     // how much of your finger's last motion carries into the drop
+  spin:        0.04,  // random tumble added on release (rad/step)
+};
+
+// ── Music ────────────────────────────────────────────────
+const ROOT = 130.81;   // C3 — everything is relative to this
+// semitones above ROOT for [index, middle, ring, pinky] — pentatonic, so any sequence flows
+const NOTES = { left: [0, 4, 7, 9], right: [12, 14, 16, 19] };
+// keyboard stand-in for testing without a camera
+const KEYS = { a: 'left0', s: 'left1', d: 'left2', f: 'left3', j: 'right0', k: 'right1', l: 'right2', ';': 'right3' };
+
+// ── Bar palette: colour, glow colour, glow strength, opacity, sound timbre ──
+const INK = {
+  red:    { c: '#ff1a10', g: 'rgba(255, 40, 20, 0.85)',  k: 1.0, a: 1,   tone: 'wood' },
+  yellow: { c: '#ffe500', g: 'rgba(255, 210, 0, 0.85)',  k: 1.0, a: 1,   tone: 'glass' },
+  green:  { c: '#0a8420', g: 'rgba(20, 130, 30, 0.6)',   k: 0.6, a: 0.9, tone: 'soft' },
+  blue:   { c: '#0a70d4', g: 'rgba(10, 100, 210, 0.75)', k: 0.9, a: 1,   tone: 'soft' },
+  pink:   { c: '#ff1462', g: 'rgba(255, 20, 90, 0.8)',   k: 1.0, a: 1,   tone: 'wood' },
+  purple: { c: '#7e5590', g: 'rgba(110, 70, 140, 0.6)',  k: 0.5, a: 1,   tone: 'soft' },
+  orange: { c: '#d4500e', g: 'rgba(220, 80, 10, 0.75)',  k: 0.8, a: 1,   tone: 'wood' },
+  cream:  { c: '#fff2da', g: 'rgba(255, 250, 235, 0.95)', k: 1.4, a: 1,  tone: 'glass' },
+};
+
+// 10 bars, one per finger. home = where it rests in the reference layout [x, y, w, h].
+// finger: 0 thumb, 1 index, 2 middle, 3 ring, 4 pinky. Thumbs are cream — they're the "pick".
+const FINGER_BARS = [
+  { side: 'left',  finger: 0, ink: 'cream',  home: [630, 693, 33, 212] },
+  { side: 'left',  finger: 1, ink: 'red',    home: [612, 190, 44,  80] },
+  { side: 'left',  finger: 2, ink: 'orange', home: [180, 782, 35,  78] },
+  { side: 'left',  finger: 3, ink: 'pink',   home: [548, 675, 37, 175] },
+  { side: 'left',  finger: 4, ink: 'purple', home: [627, 977, 36, 150] },
+  { side: 'right', finger: 0, ink: 'cream',  home: [887, 258, 35, 154] },
+  { side: 'right', finger: 1, ink: 'yellow', home: [343, 275, 40, 110] },
+  { side: 'right', finger: 2, ink: 'green',  home: [605, 372, 38,  90] },
+  { side: 'right', finger: 3, ink: 'blue',   home: [998, 503, 44, 152] },
+  { side: 'right', finger: 4, ink: 'red',    home: [841, 590, 42, 143] },
+];
+// landmark chains knuckle → tip for thumb, index, middle, ring, pinky
+const CHAIN = [[2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12], [13, 14, 15, 16], [17, 18, 19, 20]];
+const TIP = CHAIN.map(c => c[c.length - 1]);
+// relative bar lengths [thumb, index, middle, ring, pinky] — middle longest, thumb shortest
+const FINGER_RATIO = [0.55, 0.85, 1.0, 0.92, 0.7];
+const REST_LEN = 240;   // middle bar's length (ref px) when no hand is on screen
+
+// Gradient blobs: [x, y, radius, colour, alpha] — drawn in order, pale edges last
+const BG_BASE = '#d6a07a';
+const BLOBS = [
+  [0.50, 0.38, 0.45, '#c98a40', 1.0],   // ochre centre
+  [0.42, 0.56, 0.58, '#c6733a', 1.0],   // orange core
+  [0.30, 0.27, 0.36, '#e9b444', 1.0],   // yellow glow, upper left
+  [0.58, 0.82, 0.48, '#d48e7c', 0.85],  // lower salmon
+  [1.02, 0.52, 0.32, '#ee8a70', 0.9],   // right salmon
+  [0.90, 0.40, 0.22, '#a8949e', 0.55],  // blue-grey haze
+  [0.02, 0.62, 0.30, '#d29c86', 0.7],   // left mid
+  [0.00, 0.00, 0.50, '#eed4a4', 0.95],  // cream top-left
+  [0.52, -0.05, 0.38, '#e6c4a2', 0.7],  // top centre
+  [1.00, 0.00, 0.45, '#e6d2c6', 0.9],   // pale top-right
+  [0.00, 1.00, 0.38, '#e8d8d2', 0.9],   // pale bottom-left
+  [1.02, 1.02, 0.45, '#e8e6e4', 1.0],   // pale bottom-right
+  [0.50, 1.10, 0.38, '#e6d4ce', 0.7],   // bottom fade
+];
+
+const { Engine, Bodies, Body, Composite } = Matter;
+let bg, grain, bars, S = 1, SX = 1, SY = 1, t = 0, paused = false, debug = false;
+let engine, walls = [], energy = 0, pulse = 0, swirl = 0, swirlDir = 1, tintCol = "#c6733a";   // energy: the breath (0 = rest); pulse: pluck kicks feeding it
+const held = new Set(), keysDown = new Set(), ripples = [];
+
+function setup() {
+  pixelDensity(Math.min(2, displayDensity()));
+  createCanvas(windowWidth, windowHeight);
+  build();
+  engine = Engine.create();
+  engine.gravity.y = PHYSICS.gravity;
+  bars = FINGER_BARS.map(f => {
+    const [x, y, w, h0] = f.home, h = REST_LEN * FINGER_RATIO[f.finger];
+    // start in the reference layout, then gravity takes over
+    const body = Bodies.rectangle((x + w / 2) * SX, (y + h0 / 2) * SY, w * S, h * S, {
+      restitution: PHYSICS.bounce, friction: PHYSICS.friction, frictionAir: PHYSICS.air,
+      chamfer: { radius: Math.min(w, h) * S * 0.08 },
+    });
+    Composite.add(engine.world, body);
+    return { ...f, w, h, len: h * S, body, attached: false, vx: 0, vy: 0, flash: 0,
+             speed: random(0.6, 1.6), phase: random(TWO_PI) };
+  });
+  makeWalls();
+}
+
+function draw() {
+  const dt = Math.min(deltaTime / 16.67, 3);   // frame-rate independent motion
+  if (!paused) t += (deltaTime / 1000) * CONFIG.speed;
+  const hands = handsBySide();
+  followFingers(hands, dt);
+  if (!paused) Engine.update(engine, Math.min(deltaTime, 33));
+  playNotes(hands, dt);
+
+  // breath: pluck kicks (decaying) or live loudness, whichever is bigger → eased in fast, out slow
+  pulse *= Math.pow(0.5, deltaTime / (REACT.hold * 1000));
+  const target = Math.max(pulse, Math.min(1, Sound.level() * REACT.sensitivity));
+  const rate = target > energy ? REACT.inhale : REACT.exhale;
+  energy += (target - energy) * (1 - Math.pow(1 - rate, dt));
+  swirl += (energy * REACT.swirl * swirlDir - swirl) * (1 - Math.pow(0.95, dt));   // eases, so it turns rather than snaps
+
+  renderBackground();
+  drawingContext.imageSmoothingEnabled = true;
+  drawingContext.imageSmoothingQuality = 'high';
+  image(bg, 0, 0, width, height);
+  drawCamera();
+  drawRipples();
+  for (const b of bars) drawBar(b);
+  image(grain, 0, 0, width, height);
+  drawInset();
+  drawCamToast();
+  if (REC.on) return;   // recording: keep the frame clean — no hints, no debug
+  drawHint();
+  if (debug) drawDebug();
+}
+
+const handsBySide = () => {
+  const m = {};
+  for (const h of HANDS.hands || []) m[h.side] = h;
+  return m;
+};
+
+// ── Hand on screen: bars ride fingertips (pinned, but still knock loose bars around).
+//    Hand gone: bars are released with your finger's last motion and fall under gravity. ──
+function followFingers(hands, dt) {
+  const f = 1 - Math.pow(1 - FEEL.follow, dt);
+  for (const b of bars) {
+    const hand = hands[b.side], body = b.body;
+    if (hand) {
+      // length = palm size × this finger's ratio (anatomical proportions, steadier than per-finger)
+      const P = k => ({ x: hand.pts[k].x * width, y: hand.pts[k].y * height });
+      const w0 = P(0), m9 = P(9), palm = Math.hypot(m9.x - w0.x, m9.y - w0.y);
+      const fl = palm * FINGER_RATIO[b.finger];
+      const chain = CHAIN[b.finger], base = P(chain[0]), tip = P(chain[chain.length - 1]);
+      const tx = (base.x + tip.x) / 2, ty = (base.y + tip.y) / 2;   // bar lies over the finger
+      const ta = Math.atan2(tip.y - base.y, tip.x - base.x) + HALF_PI;   // and points the way it points
+      if (!b.attached) { Body.setStatic(body, true); b.attached = true; }
+      resizeBar(b, b.len + (Math.max(8, fl * FEEL.fingerLen) - b.len) * (1 - Math.pow(1 - FEEL.lenEase, dt)));
+      const nx = body.position.x + (tx - body.position.x) * f, ny = body.position.y + (ty - body.position.y) * f;
+      b.vx = (nx - body.position.x) / dt; b.vy = (ny - body.position.y) / dt;   // remembered for the fling
+      Body.setPosition(body, { x: nx, y: ny });
+      let da = ta - body.angle; da = Math.atan2(Math.sin(da), Math.cos(da));   // shortest way round
+      Body.setAngle(body, body.angle + da * f);
+    } else if (b.attached) {
+      Body.setStatic(body, false);
+      b.attached = false;
+      Body.setVelocity(body, { x: b.vx * PHYSICS.fling, y: b.vy * PHYSICS.fling });
+      Body.setAngularVelocity(body, random(-1, 1) * PHYSICS.spin);
+    }
+  }
+}
+
+// Matter's scale works in world axes, so un-rotate, stretch the long side, re-rotate
+function resizeBar(b, len) {
+  if (Math.abs(len - b.len) / b.len < 0.01) return;   // skip sub-1% changes (jitter)
+  const a = b.body.angle;
+  Body.setAngle(b.body, 0);
+  Body.scale(b.body, 1, len / b.len);
+  Body.setAngle(b.body, a);
+  b.len = len;
+}
+
+// floor + side walls just outside the screen edges
+function makeWalls() {
+  if (walls.length) Composite.remove(engine.world, walls);
+  const T = 400;
+  walls = [
+    Bodies.rectangle(width / 2, height + T / 2, width + 2 * T, T, { isStatic: true, friction: 0.8 }),
+    Bodies.rectangle(-T / 2, height / 2 - height, T, height * 3, { isStatic: true }),
+    Bodies.rectangle(width + T / 2, height / 2 - height, T, height * 3, { isStatic: true }),
+  ];
+  Composite.add(engine.world, walls);
+}
+
+// ── Pinch (or key) closes → one harp pluck ──
+function playNotes(hands, dt) {
+  const want = new Map();   // id → { side, j, bright, x, y }
+  for (const side of ['left', 'right']) {
+    const h = hands[side]; if (!h) continue;
+    h.pinch.forEach((on, j) => {
+      if (!on) return;
+      const tip = h.pts[TIP[j + 1]];
+      want.set(side + j, { side, j, bright: 1 - h.y, x: tip.x * width, y: tip.y * height });
+    });
+  }
+  for (const id of keysDown) {
+    const side = id.startsWith('left') ? 'left' : 'right', j = +id.slice(-1);
+    const b = bars.find(b => b.side === side && b.finger === j + 1);
+    if (!want.has(id)) want.set(id, { side, j, bright: 0.6, x: b.body.position.x, y: b.body.position.y });
+  }
+
+  // the moment a pinch closes → one pluck. Holding does nothing more; release + touch again to replay.
+  for (const [id, n] of want) {
+    if (held.has(id)) continue;
+    held.add(id);
+    const bar = bars.find(b => b.side === n.side && b.finger === n.j + 1);
+    const thumb = bars.find(b => b.side === n.side && b.finger === 0);
+    Sound.pluck(n.side, ROOT * Math.pow(2, NOTES[n.side][n.j] / 12), n.bright);
+    pulse = Math.min(1.5, pulse + REACT.kick);                 // every touch makes the background breathe in
+    swirlDir = n.side === "left" ? -1 : 1; tintCol = INK[bar.ink].c;   // which way it turns, which colour it takes
+    bar.flash = 1; thumb.flash = Math.max(thumb.flash, 0.7);   // finger flares, thumb (the pick) with it
+    if (FEEL.ripple > 0) ripples.push({ x: n.x, y: n.y, born: t, ink: bar.ink });
+  }
+  for (const id of [...held]) if (!want.has(id)) held.delete(id);   // released → can be plucked again
+
+  // flare fades like the note does, whether or not the pinch is still held
+  const fade = Math.pow(1 - FEEL.flashOut, dt);
+  for (const b of bars) b.flash *= fade;
+}
+
+// ── Background: soft radial blobs on a tiny buffer, upscaled = free blur ──
+function renderBackground() {
+  const ctx = bg.drawingContext, w = bg.width, h = bg.height;
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = BG_BASE;
+  ctx.fillRect(0, 0, w, h);
+  BLOBS.forEach(([x, y, r, col, a], i) => {
+    // breathing: drift widens, blobs push outward and swirl around the centre
+    const drift = CONFIG.drift * (1 + energy * REACT.wander);
+    const dx = (noise(i * 7.3, t * 0.06) - 0.5) * 2 * drift;
+    const dy = (noise(i * 3.1 + 50, t * 0.06) - 0.5) * 2 * drift;
+    const out = 1 + energy * REACT.spread;
+    const px = (x + dx - 0.5) * out, py = (y + dy - 0.5) * out;
+    const cs = Math.cos(swirl), sn = Math.sin(swirl);
+    const cx = (0.5 + px * cs - py * sn) * w, cy = (0.5 + px * sn + py * cs) * h;
+    const rr = r * Math.sqrt(w * h) * 0.894 * (1 + energy * REACT.swell);  // area-based so blobs fill any aspect
+    // every other blob leans toward the colour just played
+    if (i % 2 === 0) col = mixHex(col, tintCol, Math.min(0.75, energy * REACT.tint));
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rr);
+    g.addColorStop(0,    rgba(col, a));
+    g.addColorStop(0.35, rgba(col, a * 0.8));
+    g.addColorStop(0.7,  rgba(col, a * 0.3));
+    g.addColorStop(1,    rgba(col, 0));
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+  });
+}
+
+// ── Bars: wide halo passes + tight glow; glow breathes and flares while sounding ──
+function drawBar(b) {
+  const ctx = drawingContext, ink = INK[b.ink], pd = pixelDensity();
+  const k = ink.k * (1 + CONFIG.breath * Math.sin(t * b.speed + b.phase)) * (1 + b.flash * FEEL.flash);
+  const w = b.w * S, h = b.len;
+  ctx.save();
+  ctx.translate(b.body.position.x, b.body.position.y);
+  ctx.rotate(b.body.angle);
+  ctx.globalAlpha = ink.a;
+  ctx.fillStyle = ink.c;
+  ctx.shadowColor = ink.g;
+  ctx.shadowBlur = CONFIG.halo * k * S * pd;
+  for (let i = 0; i < CONFIG.bloom; i++) ctx.fillRect(-w / 2, -h / 2, w, h);   // stacked shadows = denser halo
+  ctx.shadowBlur = CONFIG.glow * k * S * pd * 0.5;
+  ctx.fillRect(-w / 2, -h / 2, w, h);
+  ctx.restore();
+}
+
+// expanding ring where a pinch closes — you can see the rhythm you're playing
+function drawRipples() {
+  const ctx = drawingContext, m = Math.min(width, height);
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    const r = ripples[i], age = (t - r.born) / FEEL.ripple;
+    if (age >= 1) { ripples.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = (1 - age) * 0.6;
+    ctx.strokeStyle = INK[r.ink].c;
+    ctx.lineWidth = 2 * (1 - age) + 0.5;
+    ctx.beginPath(); ctx.arc(r.x, r.y, (0.02 + age * 0.12) * m, 0, TWO_PI); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawHint() {
+  noStroke(); textFont('system-ui');
+  // browsers keep audio muted until a click/key — make that impossible to miss
+  if (!Sound.on) {
+    fill(255, 248, 238, 200); rectMode(CENTER);
+    rect(width / 2, height / 2, 300, 56, 28);
+    fill(60, 40, 30, 220); textSize(15); textAlign(CENTER, CENTER);
+    text(Sound.status === 'off' ? 'click to start sound' : 'loading harp…', width / 2, height / 2);
+    rectMode(CORNER);
+  }
+  if ((HANDS.hands || []).length) return;
+  fill(60, 40, 30, 150); textSize(12); textAlign(LEFT, BOTTOM);
+  text(HANDS.status, 16, height - 14);
+}
+
+function drawDebug() {
+  const v = HANDS.video, tw = 220, th = v && v.videoWidth ? tw * v.videoHeight / v.videoWidth : 165;
+  if (v && v.readyState >= 2) {
+    push(); translate(width - 16, 16); scale(-1, 1);          // mirrored thumbnail
+    drawingContext.drawImage(v, 0, 0, tw, th); pop();
+  }
+  noStroke(); fill(255, 255, 255, 220);
+  for (const h of HANDS.hands || []) for (const p of h.pts) circle(width - 16 - tw + p.x * tw, 16 + p.y * th, 4);
+  fill(0, 160); textSize(11); textAlign(RIGHT, TOP);
+  text((HANDS.hands || []).map(h => `${h.side}  gaps ${h.gaps.map(g => g.toFixed(2)).join(' ')}`).join('\n'), width - 16, 22 + th);
+  // breath meter: bar = current breath, tick = live audio level
+  const bx = width - 16 - tw, by = 60 + th;
+  fill(0, 60); rect(bx, by, tw, 8);
+  fill(255, 240, 210, 230); rect(bx, by, tw * Math.min(1, energy / 1.5), 8);
+  fill(0, 200); rect(bx + tw * Math.min(1, Sound.level() * REACT.sensitivity) - 1, by - 2, 2, 12);
+  textAlign(LEFT, TOP); text(`breath ${energy.toFixed(2)}  audio ${Sound.level().toFixed(3)}`, bx, by + 12);
+}
+
+// ── Helpers ──
+function build() {
+  SX = width / REF_W; SY = height / REF_H;
+  S = Math.sqrt(SX * SY);   // bar size: geometric mean of both scales
+  bg = createGraphics(Math.max(8, Math.round(width * CONFIG.bgRes)), Math.max(10, Math.round(height * CONFIG.bgRes)));
+  bg.pixelDensity(1);
+  grain = createGraphics(width, height);
+  grain.pixelDensity(1);
+  grain.loadPixels();
+  for (let i = 0; i < grain.pixels.length; i += 4) {
+    const v = Math.random() < 0.5 ? 0 : 255;
+    grain.pixels[i] = grain.pixels[i + 1] = grain.pixels[i + 2] = v;
+    grain.pixels[i + 3] = Math.random() * CONFIG.grain;
+  }
+  grain.updatePixels();
+}
+
+// blend two #rrggbb colours, k = 0 (a) … 1 (b)
+function mixHex(a, b, k) {
+  const A = parseInt(a.slice(1), 16), B = parseInt(b.slice(1), 16);
+  const ch = s => Math.round(((A >> s) & 255) * (1 - k) + ((B >> s) & 255) * k);
+  return '#' + ((ch(16) << 16) | (ch(8) << 8) | ch(0)).toString(16).padStart(6, '0');
+}
+
+function rgba(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${a})`;
+}
+
+// ── Events ──
+function mousePressed() { Sound.init(); }   // audio needs a user gesture
+
+function keyPressed() {
+  Sound.init();
+  const k = key.toLowerCase();
+  if (k === 's' && keyIsDown(SHIFT)) { saveCanvas('glow-bars', 'png'); return false; }
+  if (KEYS[k]) { keysDown.add(KEYS[k]); return false; }
+  if (k === 'x') debug = !debug;
+  if (k === 'r') { REC.toggle(); return false; }
+  if (k === 'c') { camMode = (camMode + 1) % CAMERA.modes.length; camToast = 90; }
+  if (key === ' ') paused = !paused;
+}
+
+// ── Camera layer (C cycles: off → blended → full). Mirrored, cover-fit, same mapping the hand points use ──
+const CAMERA = {
+  modes:      ['off', 'blended', 'full', 'inset'],
+  insetW:     0.24,   // "inset": small picture of you in a corner, as a fraction of canvas width
+  blendAlpha: 0.45,   // how much of you shows through the gradient in "blended"
+  blendMode:  'soft-light',   // try 'multiply' (darker, warmer) or 'luminosity' (b/w you, in the gradient's colours)
+  fullDim:    0.25,   // darken the full camera a little so the glow still pops
+};
+let camMode = 0, camToast = 0;
+function drawCamera() {
+  const v = HANDS.video;
+  const mode = CAMERA.modes[camMode];
+  if ((mode === 'blended' || mode === 'full') && v && v.readyState >= 2) {
+    const ctx = drawingContext;
+    // hand points are mapped by stretching 0–1 to the canvas, so the camera is stretched the same way to line up
+    ctx.save();
+    ctx.translate(width, 0); ctx.scale(-1, 1);          // mirror, like the hand tracking
+    if (mode === 'blended') {
+      ctx.globalAlpha = CAMERA.blendAlpha; ctx.globalCompositeOperation = CAMERA.blendMode;
+      ctx.drawImage(v, 0, 0, width, height);
+    } else {
+      ctx.drawImage(v, 0, 0, width, height);
+      ctx.globalAlpha = CAMERA.fullDim; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, width, height);
+    }
+    ctx.restore();
+  }
+}
+
+// "inset" camera: a small mirrored picture of your real hands, bottom-right, on top of everything
+function drawInset() {
+  const v = HANDS.video;
+  if (CAMERA.modes[camMode] !== 'inset' || !v || v.readyState < 2 || !v.videoWidth) return;
+  const w = width * CAMERA.insetW, h = w * v.videoHeight / v.videoWidth, m = Math.round(width * 0.02);
+  const x = width - w - m, y = height - h - m, ctx = drawingContext;
+  ctx.save();
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, 12); ctx.clip();
+  ctx.translate(x + w, y); ctx.scale(-1, 1);
+  ctx.drawImage(v, 0, 0, w, h);
+  ctx.restore();
+}
+
+function drawCamToast() {
+  const v = HANDS.video;
+  if (camToast > 0 && !REC.on) {                         // brief on-screen label after pressing C
+    camToast--;
+    noStroke(); fill(255, 248, 238, Math.min(220, camToast * 6)); rectMode(CENTER);
+    rect(width / 2, 60, 210, 44, 22); rectMode(CORNER);
+    fill(60, 40, 30, Math.min(230, camToast * 6)); textFont('system-ui'); textSize(15); textAlign(CENTER, CENTER);
+    text(`camera: ${CAMERA.modes[camMode]}${camMode && !(v && v.readyState >= 2) ? ' (no camera yet)' : ''}`, width / 2, 60);
+  }
+}
+
+function keyReleased() {
+  const k = key.toLowerCase();
+  if (KEYS[k]) keysDown.delete(KEYS[k]);
+}
+
+// tab hidden → stop everything ringing
+document.addEventListener('visibilitychange', () => { if (document.hidden) { keysDown.clear(); held.clear(); } });
+
+function windowResized() {
+  if (windowWidth < 2 || windowHeight < 2) return;   // hidden/minimised window — keep the last size
+  resizeCanvas(windowWidth, windowHeight);
+  build();
+  makeWalls();
+  // pull anything now off-screen back inside
+  for (const b of bars) if (!b.attached && (b.body.position.x > width || b.body.position.y > height))
+    Body.setPosition(b.body, { x: Math.min(b.body.position.x, width - 40), y: Math.min(b.body.position.y, height - 80) });
+}
+</script>
+</body>
+</html>
